@@ -94,3 +94,111 @@ jobs:
               add(name, url, profile)
           search_feed('AI 技术发布', 'AI 模型 OR Agent OR MCP OR Skill OR 人工智能 开源', 'ai-frontier')
           search_feed('国产芯片与推理', '昇腾 OR AI 编译器 OR 大模型推理 OR 算子融合', 'ai-infra')
+          search_feed('AI 职业与产业', 'AI 人才 OR 算法工程师 OR 测试开发 OR AI 基础设施', 'career')
+          search_feed('效率工具与摄影', 'Mac 开源工具 OR 知识管理 OR 摄影软件 OR Android 效率工具', 'life-tools')
+          search_feed('重大科技动态', '人工智能 重大突破 OR 科技产业 重大进展', 'major-tech')
+          github = old.get('github', [])
+          for item in github:
+              item['profile'] = 'ai-infra' if item.get('type') == 'repo_releases' else 'ai-frontier'
+              item['category'] = item['profile']
+          c['sources'] = {
+              'rss': rss,
+              'github': github,
+              'hackernews': {'enabled': True, 'fetch_top_stories': 25, 'min_score': 150, 'profile': ['oss-projects', 'ai-frontier', 'ai-infra', 'major-tech']},
+              'ossinsight': {'enabled': True, 'period': 'past_24_hours', 'languages': ['All'], 'keywords': [], 'min_stars': 10, 'max_items': 25, 'category': 'oss-projects', 'profile': 'oss-projects'},
+          }
+          (p / 'config.json').write_text(json.dumps(c, ensure_ascii=False), encoding='utf-8')
+          PY
+      - name: Generate technology briefing
+        id: horizon
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uv run horizon --hours 24
+      - name: Check university notices and send daily email
+        if: ${{ always() && steps.horizon.outcome != 'skipped' }}
+        env:
+          EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          HORIZON_OUTCOME: ${{ steps.horizon.outcome }}
+        run: |
+          uv run python - <<'PY'
+          import os, re, smtplib, ssl
+          from pathlib import Path
+          from datetime import datetime, timezone, timedelta
+          from urllib.parse import urljoin, urlparse
+          from email.message import EmailMessage
+          from email.utils import formataddr
+          import requests
+          from bs4 import BeautifulSoup
+          from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+          sources = {
+              '研招网博士招生': 'https://yz.csu.edu.cn/bszs/tzgg.htm',
+              '研招网最新公告': 'https://yz.csu.edu.cn/zxgg.htm',
+              '研招网博士招生公示': 'https://yz.csu.edu.cn/xxgk/bszsgs.htm',
+              '研究生院通知': 'https://gra.csu.edu.cn/yjsytz.htm',
+              '计算机学院招生信息': 'https://cse.csu.edu.cn/rcpy/yjsjy/zsxx.htm',
+              '计算机学院研究生通知': 'https://cse.csu.edu.cn/rcpy/yjsjy/tzgg.htm',
+          }
+          keywords = ('硕博连读', '博士招生', '博士研究生招生', '博士生招生', '博士研究生招收', '博士招生指标', '博士导师', '博士研究生考核', '博士研究生报名', '博士研究生调剂', '博士研究生录取', '博士生招生计划', '博士招生计划', '招生指标', '博士生指标')
+          matches = {}
+          status = []
+          for name, url in sources.items():
+              try:
+                  res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=15)
+                  res.raise_for_status()
+                  soup = BeautifulSoup(res.content, 'html.parser')
+                  entries = 0
+                  for a in soup.select('a[href]'):
+                      link = urljoin(res.url, a['href'])
+                      title = ' '.join(a.get_text(' ', strip=True).split())
+                      attr = a.get('title', '').strip()
+                      if len(attr) > len(title): title = attr
+                      if urlparse(link).hostname not in ('yz.csu.edu.cn', 'gra.csu.edu.cn', 'cse.csu.edu.cn') or '/info/' not in urlparse(link).path or not title:
+                          continue
+                      entries += 1
+                      years = re.findall(r'20\d{2}', title)
+                      if years and '2027' not in years: continue
+                      if '直博' in title and '硕博连读' not in title: continue
+                      if any(word in title for word in keywords): matches[link] = (title, name)
+                  status.append((name, url, '已检查' if entries else '未识别到公告列表，需人工确认'))
+              except Exception as exc:
+                  print(f'University source unavailable: {name} ({type(exc).__name__})')
+                  status.append((name, url, '访问失败，需人工确认'))
+          school = ['# 中南大学硕博连读及博士招生', '']
+          if matches:
+              school += ['**发现相关候选通知，请核对原文。以下可能包括已有公告，并非都属于今日新增。**', '']
+              for link, (title, name) in matches.items():
+                  safe_title = title.replace('[', '［').replace(']', '］')
+                  school.append(f'- [{safe_title}]({link})（{name}）')
+          else:
+              school += ['本次成功读取的官方公告首页未发现符合条件的2027级或未注明年份的相关标题。这不代表学校尚未发布；站点失败、往期列表、附件和内部通知可能未被覆盖。', '']
+          school += ['', '**官网检查状态**', '']
+          school += [f'- [{name}]({url})：{state}' for name, url, state in status]
+          school += ['', '重要通知请优先打开原文核对报名时间、申请资格、导师指标、材料及考核安排。', '', '---', '']
+          now = datetime.now(timezone(timedelta(hours=8)))
+          today_utc = datetime.now(timezone.utc).date().isoformat()
+          summaries = Path('data/summaries')
+          report = summaries / f'horizon-{today_utc}-zh.md'
+          if os.environ.get('HORIZON_OUTCOME') == 'success' and report.is_file():
+              tech = report.read_text(encoding='utf-8')
+          else:
+              tech = '本次未生成可用技术日报。请查看 GitHub Actions 日志；学校通知检查独立执行。'
+          text = '\n'.join(school) + '\n' + tech
+          body = _render_email_markdown(_prepare_email_markdown(text))
+          sender = os.environ['EMAIL_ADDRESS'].strip()
+          receiver = os.environ['EMAIL_TO'].strip()
+          msg = EmailMessage()
+          msg['Subject'] = f'Horizon Daily - {now.date().isoformat()}'
+          msg['From'] = formataddr(('Horizon Daily', sender))
+          msg['To'] = receiver
+          msg.set_content(text)
+          msg.add_alternative('<html><body style="font-family:Arial,sans-serif;line-height:1.65;max-width:800px;margin:auto;padding:16px">' + body + '</body></html>', subtype='html')
+          with smtplib.SMTP_SSL('smtp.qq.com', 465, timeout=40, context=ssl.create_default_context()) as smtp:
+              smtp.login(sender, os.environ['EMAIL_PASSWORD'])
+              rejected = smtp.send_message(msg)
+              if rejected: raise RuntimeError('SMTP refused recipient')
+          print('Email accepted by SMTP server.')
+          PY
