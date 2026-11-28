@@ -8,72 +8,89 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: horizon-daily
+  cancel-in-progress: false
+
 jobs:
   daily:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     steps:
       - uses: actions/checkout@v6
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
+          python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
-
       - name: Install dependencies
         run: uv sync
-
-      - name: Run Horizon
-        env:
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
-          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      - name: Prepare personalized configuration
         run: |
           python - <<'PY'
           import json
-          import os
           from pathlib import Path
+          from urllib.parse import urlencode
 
-          p = Path("data")
-          c = json.loads(
-              (p / "config.github.json").read_text()
-          )
-
-          c["ai"]["languages"] = ["zh"]
-          c["digest"]["max_items"] = 15
-          c["webhook"] = {"enabled": False}
-
-          c["sources"]["rss"] = [
-              s for s in c["sources"]["rss"]
-              if s["name"] not in ["CNBC Finance", "LWN.net"]
-          ]
-
-          c["sources"]["telegram"] = {"enabled": False}
-
-          c["email"] = {
-              "enabled": True,
-              "smtp_server": "smtp.qq.com",
-              "smtp_port": 465,
-              "imap_enabled": False,
-              "imap_server": "imap.qq.com",
-              "imap_port": 993,
-              "email_address": os.environ["EMAIL_ADDRESS"],
-              "password_env": "EMAIL_PASSWORD",
-              "sender_name": "Horizon Daily"
+          p = Path('data')
+          c = json.loads((p / 'config.github.json').read_text())
+          c['ai']['languages'] = ['zh']
+          c['webhook'] = {'enabled': False}
+          c['email'] = {'enabled': False, 'smtp_server': 'smtp.qq.com',
+                        'imap_server': 'imap.qq.com', 'email_address': 'disabled@example.com'}
+          categories = {
+              'oss-projects': ('GitHub 优质开源项目', 5, '真实可用、有源码和文档、能解决现实问题的软件；优先实用性、维护状态、使用成本和长期价值。仅凭 Star 数不能评高分。'),
+              'ai-frontier': ('AI 前沿动态', 3, '新模型、新能力、Agent、MCP、Skill、重要 AI 工具和产品发布；优先实际能力、开放程度、可用性与技术变化。'),
+              'ai-infra': ('AI Infra 与工程技术', 3, 'AI 编译器、推理引擎、算子融合、调度、量化、国产 AI 芯片、AI 测试与工程优化；优先机制、可复现实验和实际部署价值。'),
+              'research': ('科研情报', 2, '计算机视觉、少样本、异常检测、域泛化、智慧农业；优先方法创新、有代码或数据、可复现、较低计算和采集成本。论文未提供代码或未同行评议时明确说明。'),
+              'career': ('职业与行业发展', 2, 'AI 算法、测试开发、AI 基础设施的岗位与技能需求、真实行业趋势、重大产业机会；避免招聘广告、无证据预测和泛泛职场鸡汤。'),
+              'life-tools': ('个人效率与生活', 2, 'Mac、Android、个人知识管理、学习效率、摄影构图调色、实用生产力工具；优先可上手、非炫技和合理成本。'),
+              'major-tech': ('重大科技新闻', 2, '真正有广泛科技产业影响的事件；不要普通诉讼、一般安全事件、八卦、炒作或局部技术讨论，除非有明确重大行业影响。'),
           }
+          base = json.loads(Path('profiles/tech-news/profile.json').read_text())
+          settings = {}
+          groups = {}
+          for key, (name, limit, interest) in categories.items():
+              d = Path('profiles') / key
+              d.mkdir(exist_ok=True)
+              profile = dict(base, id=key, name=name, display_names={'zh': name})
+              profile['enrichment'] = {'prompt': 'enrichment.md', 'blocks': [
+                  {'id': 'summary', 'type': 'section', 'tools': [], 'primary': True},
+                  {'id': 'impact', 'type': 'section', 'tools': [], 'optional': True},
+              ]}
+              (d / 'profile.json').write_text(json.dumps(profile, ensure_ascii=False), encoding='utf-8')
+              (d / 'match.md').write_text(interest, encoding='utf-8')
+              (d / 'analysis.md').write_text(f'''# Evaluation goal
+          {interest}
+          # Scoring
+          0–10分衡量与本板块的相关性和实际收益。实际应用价值30%、职业或长期学习价值25%、新颖程度20%、长期使用价值15%、来源可信度10%。
+          9–10：直接有用且证据扎实；7–8：明确相关且值得了解；5–6：相关但收益有限；0–4：偏题、营销、重复、未经证实或缺乏实际价值。与本板块不相关的内容不得超过4分。不要为凑数打高分。区分事实和推测。输出具体标签。
+          ''', encoding='utf-8')
+              (d / 'enrichment.md').write_text(f'''# Role
+          为时间有限的技术学习者提供简明、可信的中文情报。关注：{interest}
+          # Blocks
+          - `summary`: 用2–3句、约80–140个汉字说明发生了什么、核心变化或功能，保留关键数据和原文限制，不重复标题。
+          - `impact`: 用1–2句说明为什么值得关注、可能怎么用或是否值得读原文。若是工具，说明已知的使用条件；若是论文，注明已知代码情况和验证限制。没有依据的成本、代码状态、指标不要编造。可省略没有实际意义的建议。
+          # Writing rules
+          全文每条约120–220个汉字，不展开长篇背景、不复述网友评论，不捏造未提供的事实、链接、版本、价格或 Star 数。标题简洁。重要事实注明来源性质和限制。
+          ''', encoding='utf-8')
+              settings[key] = {'threshold': 7.0 if key != 'major-tech' else 8.0, 'topic_dedup': True}
+              groups[key] = {'name': name, 'limit': limit, 'categories': [key]}
+          c['processing'] = {'profiles_dir': 'profiles', 'default_profile': 'ai-frontier', 'profile_settings': settings}
+          c['digest'] = {'max_items': 19, 'group_by': 'profile', 'profile_order': list(categories), 'category_groups': groups, 'default_group_limit': 1}
 
-          (p / "config.json").write_text(
-              json.dumps(c, ensure_ascii=False),
-              encoding="utf-8"
-          )
-
-          (p / "subscribers.json").write_text(
-              json.dumps([os.environ["EMAIL_TO"]])
-          )
-          PY
-
-          uv run horizon --hours 24
+          old = c['sources']
+          rss = []
+          def add(name, url, profile):
+              rss.append({'name': name, 'url': url, 'enabled': True, 'profile': profile, 'category': profile})
+          for item in old.get('rss', []):
+              name = item['name']
+              mapping = {'Simon Willison': 'ai-frontier', 'vLLM Blog': 'ai-infra', 'Semianalysis': 'ai-infra', 'GitHub Trending - Daily': 'oss-projects'}
+              if name in mapping:
+                  add(name, item['url'], mapping[name])
+          add('arXiv cs.CV', 'https://rss.arxiv.org/rss/cs.CV', 'research')
+          add('NVIDIA CUDA Blog', 'https://developer.nvidia.com/blog/tag/cuda/feed/', 'ai-infra')
+          def search_feed(name, query, profile):
+              url = 'https://news.google.com/rss/search?' + urlencode({'q': query + ' when:1d', 'hl': 'zh-CN', 'gl': 'CN', 'ceid': 'CN:zh-Hans'})
+              add(name, url, profile)
+          search_feed('AI 技术发布', 'AI 模型 OR Agent OR MCP OR Skill OR 人工智能 开源', 'ai-frontier')
+          search_feed('国产芯片与推理', '昇腾 OR AI 编译器 OR 大模型推理 OR 算子融合', 'ai-infra')
