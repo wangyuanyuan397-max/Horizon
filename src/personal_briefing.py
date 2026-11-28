@@ -1,3 +1,67 @@
+"""Personal discovery layer. Run from Horizon root: uv run python -m src.personal_briefing --hours 24"""
+import asyncio
+import collections
+import hashlib
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import feedparser
+import httpx
+from .main import main
+from .models import ContentItem, SourceType
+from .orchestrator import HorizonOrchestrator
+
+CAPS = {'oss-projects': 12, 'ai-frontier': 8, 'ai-infra': 8, 'research': 8,
+        'career': 4, 'life-tools': 6, 'major-tech': 4, 'other': 4}
+TERMS = ('few-shot', 'domain generalization', 'domain adaptation', 'anomaly detection',
+         'plant disease', 'small object', 'open-set', 'agriculture')
+old_fetch = HorizonOrchestrator.fetch_all_sources
+old_analyze = HorizonOrchestrator.analyze_items
+watch = Path('data/personal-watchlist.md')
+
+
+def ident(prefix, url):
+    return prefix + ':' + hashlib.sha256(url.encode()).hexdigest()[:20]
+
+
+def project(row, profile, now):
+    if row.get('archived') or row.get('fork') or not row.get('description'):
+        return None
+    url, name = row['html_url'], row['full_name']
+    stars = row.get('stargazers_count', 0)
+    license_name = (row.get('license') or {}).get('spdx_id', 'unknown')
+    description = row['description']
+    content = (f'{name}: {description}\nTotal stars: {stars}; language: {row.get("language")}; '
+               f'license: {license_name}; last pushed: {row.get("pushed_at")}; '
+               f'created: {row.get("created_at")}. Topics: {row.get("topics", [])}. '
+               'Repository search result, not necessarily a new release. Installation and performance not verified.')
+    return ContentItem(id=ident('github:search', url), source_type=SourceType.GITHUB,
+                       title=f'{name} ({stars} stars) — {description}', url=url, content=content,
+                       author=name.split('/')[0], published_at=now, profile=profile,
+                       metadata={'repo': name, 'category': profile, 'feed_name': 'GitHub search'})
+
+
+async def github(now):
+    recent = (now-timedelta(days=30)).date().isoformat()
+    created = (now-timedelta(days=90)).date().isoformat()
+    queries = [('oss-projects', f'topic:ai stars:>=100 created:>={created} pushed:>={recent}'),
+               ('oss-projects', f'topic:developer-tools stars:>=100 pushed:>={recent}'),
+               ('life-tools', f'topic:macos stars:>=100 pushed:>={recent}'),
+               ('life-tools', f'topic:productivity stars:>=100 pushed:>={recent}')]
+    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'Horizon-personal'}
+    if os.getenv('GITHUB_TOKEN'):
+        headers['Authorization'] = 'Bearer ' + os.environ['GITHUB_TOKEN']
+    items = []
+    async with httpx.AsyncClient(timeout=25, headers=headers) as client:
+        for profile, q in queries:
+            try:
+                r = await client.get('https://api.github.com/search/repositories', params={
+                    'q': q+' archived:false fork:false', 'sort': 'stars', 'order': 'desc', 'per_page': 8})
+                r.raise_for_status()
+                batch = [project(row, profile, now) for row in r.json().get('items', [])]
+                batch = [x for x in batch if x is not None]
                 items.extend(batch)
                 print(f'Personal GitHub search {profile}: {len(batch)} candidates')
             except Exception as e:
