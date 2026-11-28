@@ -62,7 +62,7 @@ jobs:
               "imap_port": 993,
               "email_address": os.environ["EMAIL_ADDRESS"],
               "password_env": "EMAIL_PASSWORD",
-              "sender_name": "我的AI技术情报站"
+              "sender_name": "Horizon Daily"
           }
 
           (p / "config.json").write_text(
