@@ -1,0 +1,76 @@
+name: My Horizon Daily
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run Horizon
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          p = Path("data")
+          c = json.loads(
+              (p / "config.github.json").read_text()
+          )
+
+          c["ai"]["languages"] = ["zh"]
+          c["digest"]["max_items"] = 15
+          c["webhook"] = {"enabled": False}
+
+          c["sources"]["rss"] = [
+              s for s in c["sources"]["rss"]
+              if s["name"] not in ["CNBC Finance", "LWN.net"]
+          ]
+
+          c["sources"]["telegram"] = {"enabled": False}
+
+          c["email"] = {
+              "enabled": True,
+              "smtp_server": "smtp.qq.com",
+              "smtp_port": 465,
+              "imap_enabled": False,
+              "email_address": os.environ["EMAIL_ADDRESS"],
+              "password_env": "EMAIL_PASSWORD",
+              "sender_name": "我的AI技术情报站"
+          }
+
+          (p / "config.json").write_text(
+              json.dumps(c, ensure_ascii=False),
+              encoding="utf-8"
+          )
+
+          (p / "subscribers.json").write_text(
+              json.dumps([os.environ["EMAIL_TO"]])
+          )
+          PY
+
+          uv run horizon --hours 24
